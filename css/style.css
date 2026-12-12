@@ -5,6 +5,12 @@
    6. Dock     7. Reviews   8. Buy   9. Bottle   10. About   11. Surprise
    ===================================================================== */
 
+/* Josefin Sans, served from this site (same subsets as Google Fonts, no extra connection) */
+@import "@fontsource/josefin-sans/latin-300.css";
+@import "@fontsource/josefin-sans/latin-ext-300.css";
+@import "@fontsource/josefin-sans/latin-400.css";
+@import "@fontsource/josefin-sans/latin-ext-400.css";
+
 /* ---------- 1. Tokens ---------- */
 :root {
   color-scheme: dark;
@@ -35,6 +41,9 @@ svg { display: block; }
 :focus-visible { outline: 2px solid var(--gold); outline-offset: 3px; }
 
 #scene { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+/* phones without a real GPU: a still of the 3D bottle on the home page instead */
+#poster { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; opacity: 0; transition: opacity .8s var(--ease); }
+.no-3d[data-view="home"]:not(.in-reviews) #poster { opacity: 1; }
 
 /* =====================================================================
    3. LIQUID GLASS
@@ -96,8 +105,8 @@ svg { display: block; }
   width: min(48vw, 280px);
   aspect-ratio: 2368 / 509;
   background: linear-gradient(to top, #fff var(--p), #6b625d var(--p));
-  -webkit-mask: url("../assets/andisuronno-wordmark.png") center / contain no-repeat;
-          mask: url("../assets/andisuronno-wordmark.png") center / contain no-repeat;
+  -webkit-mask: url("../assets/andisuronno-wordmark-mask.webp") center / contain no-repeat;
+          mask: url("../assets/andisuronno-wordmark-mask.webp") center / contain no-repeat;
   filter: drop-shadow(0 0 18px rgba(255, 190, 120, calc(var(--glow, 0) * .5)));
   transition: transform 1s var(--ease);
 }
