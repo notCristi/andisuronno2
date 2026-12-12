@@ -38,8 +38,9 @@ export function createBottle(canvas, onProgress = () => {}) {
   scene.add(camera);
 
   // ---------- studio lighting: softboxes baked into the reflections ----------
-  const pmrem = new THREE.PMREMGenerator(renderer);
-  {
+  // (built in the loading chain below, so creating the bottle stays quick)
+  const buildEnvironment = () => {
+    const pmrem = new THREE.PMREMGenerator(renderer);
     const s = new THREE.Scene();
     s.add(new THREE.Mesh(new THREE.SphereGeometry(30, 32, 16), new THREE.MeshBasicMaterial({ color: 0x0a0503, side: THREE.BackSide })));
     const box = (w, h, hex, k, x, y, z) => {
@@ -52,7 +53,7 @@ export function createBottle(canvas, onProgress = () => {}) {
     box(18, 9, 0xff8a2e, 3.2, 0, -1, -12);
     box(10, 3, 0xffb27a, 1.2, 0, -6, 10);
     scene.environment = pmrem.fromScene(s, 0.02).texture;
-  }
+  };
   scene.add(new THREE.HemisphereLight(0xffe2c0, 0x1a0800, 0.35));
   const key = new THREE.DirectionalLight(0xfff1dc, 1.8); key.position.set(-5, 10, 9); scene.add(key);
   const rimL = new THREE.DirectionalLight(0xffa050, 2.4); rimL.position.set(-8, 3, -7); scene.add(rimL);
@@ -287,10 +288,22 @@ export function createBottle(canvas, onProgress = () => {}) {
   const loader = new THREE.TextureLoader();
   let loaded = 0; const TOTAL = 12;
   const tick = v => { loaded++; onProgress(loaded / (TOTAL + 1)); return v; };
-  const tex = (url, srgb = true) => new Promise((ok, no) => loader.load(TEX + url, t => {
+  // Chromium decodes the big label images off the main thread (ImageBitmap); the options give exactly
+  // the pixels the <img> path uploads (flipped, not premultiplied, no colour conversion).
+  // Safari keeps the classic <img> path.
+  const ua = navigator.userAgent;
+  const useBitmap = typeof createImageBitmap === 'function' && /Chrome\/|Chromium\//.test(ua) && !/CriOS/.test(ua);
+  const bitmapTex = url => fetch(TEX + url).then(r => { if (!r.ok) throw new Error(url); return r.blob(); })
+    .then(b => createImageBitmap(b, { imageOrientation: 'flipY', premultiplyAlpha: 'none', colorSpaceConversion: 'none' }))
+    .then(bmp => { const t = new THREE.Texture(bmp); t.flipY = false; t.needsUpdate = true; return t; });
+  const imgTex = url => new Promise((ok, no) => loader.load(TEX + url, ok, undefined, no));
+  const tex = (url, srgb = true) => (useBitmap ? bitmapTex(url).catch(() => imgTex(url)) : imgTex(url)).then(t => {
     if (srgb) t.colorSpace = THREE.SRGBColorSpace;
-    t.anisotropy = renderer.capabilities.getMaxAnisotropy(); ok(t);
-  }, undefined, no)).then(tick);
+    t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+    return t;
+  }).then(tick);
+  // hand the browser back control between the big steps, so the page never freezes for long
+  const nextTask = () => new Promise(ok => setTimeout(ok, 0));
   const image = url => new Promise((ok, no) => { const im = new Image(); im.onload = () => ok(im); im.onerror = no; im.src = TEX + url; }).then(tick);
   const pixels = url => image(url).then(im => {
     const c = document.createElement('canvas'); c.width = im.width; c.height = im.height;
@@ -384,7 +397,7 @@ export function createBottle(canvas, onProgress = () => {}) {
     image('exepublisher-word.webp'), image('exepublisher-icon.webp'), tex('label-front-mr.webp', false), tex('label-front-height.webp', false),
     tex('label-back.jpg'), tex('label-back-mr.webp', false), tex('label-back-height.webp', false),
     heavy.then(tick)
-  ]).then(([labelTex, maskTex, wordH, crest, exeWord, exeIcon, labelMR, labelH, backTex, backMR, backH, built]) => {
+  ]).then(async ([labelTex, maskTex, wordH, crest, exeWord, exeIcon, labelMR, labelH, backTex, backMR, backH, built]) => {
     // the worker's results go into the meshes and textures that are already in the scene
     glass.geometry = toGeometry(built.glass);
     liquid.geometry = toGeometry(built.liquid);
@@ -414,6 +427,7 @@ export function createBottle(canvas, onProgress = () => {}) {
     patchHighlight(label.material, HL.front);
     patchHighlight(backLabel.material, HL.back);
 
+    await nextTask();
     const band = new THREE.Mesh(new THREE.CylinderGeometry(R + .008, R + .008, .57, 160, 1, true),
       new THREE.MeshPhysicalMaterial({ ...neckBand(exeWord), metalness: 1, roughness: 1, bumpScale: 1.5, clearcoat: .12, clearcoatRoughness: .35, envMapIntensity: 1 }));
     band.position.y = 6.895; band.rotation.y = Math.PI;
@@ -426,6 +440,7 @@ export function createBottle(canvas, onProgress = () => {}) {
     patchHighlight(band.material, HL.band);
     medalMat = medal.material; medalMat.emissive.set(0xffffff); medalMat.emissiveIntensity = 0;
 
+    await nextTask();
     // engraved wordmark on all four cap faces
     const fw = CW * .86, fh = fw * wordH.h / wordH.w;
     capMask.value = maskTex; capHalf.value.set(fw / 2, fh / 2);
@@ -445,6 +460,7 @@ export function createBottle(canvas, onProgress = () => {}) {
       f.rotation.y = r;
       capGroup.add(f);
     });
+    await nextTask();
     // crest pressed into the top of the cap
     const S = 512, cc = document.createElement('canvas'); cc.width = cc.height = S;
     const cx = cc.getContext('2d'), out = cx.createImageData(S, S);
@@ -460,7 +476,18 @@ export function createBottle(canvas, onProgress = () => {}) {
     capGroup.add(topM);
 
     // compile every shader now, so the first frames don't stutter
-    renderer.compile(scene, camera);
+    await nextTask();
+    buildEnvironment();
+    // the GPU compiles the shaders in parallel (KHR_parallel_shader_compile) instead of blocking the page
+    await nextTask();
+    await renderer.compileAsync(scene, camera);
+    // upload the artwork one texture at a time, before the splash lifts
+    const textures = new Set();
+    scene.traverse(o => {
+      for (const m of [o.material].flat()) if (m) for (const v of Object.values(m)) if (v?.isTexture) textures.add(v);
+    });
+    for (const t of textures) { renderer.initTexture(t); await nextTask(); }
+    drawing = true;
     onProgress(1);
   });
 
@@ -584,7 +611,7 @@ export function createBottle(canvas, onProgress = () => {}) {
       const surf = (plane.w - nS.x * b.x - nS.z * b.z) / nS.y;
       if (b.y > surf - .04 || Math.abs(b.x / (a - .05)) ** n + Math.abs(b.z / (bb - .05)) ** n > 1) b.on = false;
     }
-    bubs.forEach((b, i) => bubPos.set(b.on ? [b.x, b.y, b.z] : [0, -1000, 0], i * 3));
+    bubs.forEach((b, i) => { bubPos[i * 3] = b.on ? b.x : 0; bubPos[i * 3 + 1] = b.on ? b.y : -1000; bubPos[i * 3 + 2] = b.on ? b.z : 0; });
     bubbles.geometry.attributes.position.needsUpdate = true;
   }
 
@@ -605,7 +632,7 @@ export function createBottle(canvas, onProgress = () => {}) {
     return { c: new THREE.Vector3(...(hi.c || h.p)), n: new THREE.Vector3(...h.n), w: hi.w || 2, h: hi.h || 1 };
   });
   let areaTop = .6; // how much of the screen (from the top) is free above the info card
-  const tmpV = new THREE.Vector3(), tmpN = new THREE.Vector3(), nMat = new THREE.Matrix3();
+  const tmpV = new THREE.Vector3(), tmpN = new THREE.Vector3(), tmpD = new THREE.Vector3(), nMat = new THREE.Matrix3();
   function toWorld(i, outP, outN) {
     outP.copy(hsLocal[i].p); bottle.localToWorld(outP);
     nMat.getNormalMatrix(bottle.matrixWorld); outN.copy(hsLocal[i].n).applyMatrix3(nMat).normalize();
@@ -613,7 +640,7 @@ export function createBottle(canvas, onProgress = () => {}) {
   function projectHotspots() {
     for (let i = 0; i < hsLocal.length; i++) {
       toWorld(i, tmpV, tmpN);
-      const facing = tmpN.dot(tmpN.clone().copy(camera.position).sub(tmpV).normalize());
+      const facing = tmpN.dot(tmpD.copy(camera.position).sub(tmpV).normalize());
       tmpV.project(camera);
       hsScreen[i].x = (tmpV.x * .5 + .5) * innerWidth;
       hsScreen[i].y = (-tmpV.y * .5 + .5) * innerHeight;
@@ -627,6 +654,10 @@ export function createBottle(canvas, onProgress = () => {}) {
   const focusP = new THREE.Vector3(), focusN = new THREE.Vector3(), upW = new THREE.Vector3(), qTmp = new THREE.Quaternion();
   const goalUp = new THREE.Vector3(0, 1, 0), camUp = new THREE.Vector3(0, 1, 0);
   let onFrame = () => {};
+  // nothing is drawn while the bottle is still being put together under the splash:
+  // a frame would force the GPU to finish compiling the shaders right away and freeze the page
+  let drawing = false;
+  ready.catch(() => { drawing = true; });
 
   renderer.setAnimationLoop(() => {
     const raw = clock.getDelta(), dt = Math.min(raw, 1 / 30) || 1 / 60, t = clock.elapsedTime;
@@ -711,9 +742,9 @@ export function createBottle(canvas, onProgress = () => {}) {
     if (goldMat) goldMat.emissiveIntensity = HL.cap.amt.value * 1.4;
 
     placeTitle(dt);
-    projectHotspots();
-    onFrame(hsScreen);
-    renderer.render(scene, camera);
+    // the dots only exist on the Bottle page
+    if (pose === POSES.bottle) { projectHotspots(); onFrame(hsScreen); }
+    if (drawing) renderer.render(scene, camera);
   });
 
   // ---------- public controls used by app.js ----------
