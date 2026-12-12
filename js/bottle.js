@@ -5,8 +5,9 @@
 // =====================================================================
 import * as THREE from 'three';
 import { HOTSPOTS } from './hotspots.js';
+import { R, WALL, BASE, FILL, LW, LH, LY, RECESS, BOTTLE_H, BOTTLE_MID, LIQ_TOP, rows, faceZ, buildHeavy } from './shape.js';
 
-const TEX = 'assets/textures/';
+import { TEX } from './textures.js';
 
 // Where the bottle sits on each page.
 //   x, y : centre, as a fraction of the phone screen width / height (0 = middle)
@@ -72,160 +73,28 @@ export function createBottle(canvas, onProgress = () => {}) {
     camera.add(backdrop);
   }
 
-  // ---------- noise for the hammered glass ----------
-  function field(size, seed, octs) {
-    let s = seed; const rnd = () => (s = (s * 16807) % 2147483647) / 2147483647;
-    const h = new Float32Array(size * size);
-    for (const [cells, amp, ridge] of octs) {
-      const g = new Float32Array(cells * cells).map(rnd);
-      for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
-        const fx = x / size * cells, fy = y / size * cells;
-        const x0 = Math.floor(fx), y0 = Math.floor(fy), tx = fx - x0, ty = fy - y0;
-        const sx = tx * tx * (3 - 2 * tx), sy = ty * ty * (3 - 2 * ty);
-        const v = (i, j) => g[(j % cells) * cells + (i % cells)];
-        const a = v(x0, y0) + (v(x0 + 1, y0) - v(x0, y0)) * sx;
-        const b = v(x0, y0 + 1) + (v(x0 + 1, y0 + 1) - v(x0, y0 + 1)) * sx;
-        let n = a + (b - a) * sy;
-        if (ridge) n = (1 - Math.abs(2 * n - 1)) ** 2;
-        h[y * size + x] += n * amp;
-      }
-    }
-    let lo = Infinity, hi = -Infinity;
-    for (const v of h) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
-    for (let i = 0; i < h.length; i++) h[i] = (h[i] - lo) / (hi - lo);
-    return h;
-  }
-  function sampler(h, size) {
-    return (u, v) => {
-      const fx = ((u % 1) + 1) % 1 * size, fy = ((v % 1) + 1) % 1 * size;
-      const x0 = Math.floor(fx), y0 = Math.floor(fy), tx = fx - x0, ty = fy - y0;
-      const x1 = (x0 + 1) % size, y1 = (y0 + 1) % size;
-      const a = h[y0 * size + x0] * (1 - tx) + h[y0 * size + x1] * tx;
-      const b = h[y1 * size + x0] * (1 - tx) + h[y1 * size + x1] * tx;
-      return a * (1 - ty) + b * ty;
-    };
-  }
-  function normalTex(h, size, k) {
-    const c = document.createElement('canvas'); c.width = c.height = size;
-    const ctx = c.getContext('2d'); const img = ctx.createImageData(size, size);
-    for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
-      const L = h[y * size + (x + size - 1) % size], R = h[y * size + (x + 1) % size];
-      const U = h[((y + size - 1) % size) * size + x], D = h[((y + 1) % size) * size + x];
-      const nx = (L - R) * k, ny = (U - D) * k, l = Math.hypot(nx, ny, 1), i = (y * size + x) * 4;
-      img.data[i] = (nx / l * .5 + .5) * 255; img.data[i + 1] = (ny / l * .5 + .5) * 255;
-      img.data[i + 2] = (1 / l * .5 + .5) * 255; img.data[i + 3] = 255;
-    }
-    ctx.putImageData(img, 0, 0);
-    const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping;
-    return t;
-  }
-  const HS = 256;
-  const hammer = (() => {
-    const base = sampler(field(HS, 11, [[4, 1, 0], [8, .5, 1], [16, .14, 0]]), HS);
-    const wx = sampler(field(HS, 23, [[3, 1, 0], [6, .4, 0]]), HS);
-    const wy = sampler(field(HS, 37, [[3, 1, 0], [6, .4, 0]]), HS);
-    const out = new Float32Array(HS * HS);
-    for (let y = 0; y < HS; y++) for (let x = 0; x < HS; x++) {
-      const u = x / HS, v = y / HS;
-      out[y * HS + x] = base(u + (wx(u, v) - .5) * .22, v + (wy(u, v) - .5) * .35);
-    }
-    return sampler(out, HS);
-  })();
-  const fineNormal = normalTex(field(256, 5, [[16, 1, 1], [32, .35, 0]]), 256, 2.2);
-  fineNormal.repeat.set(10, 6);
-
-  // ---------- bottle shape ----------
-  const BW = 2.05, BD = 0.95, BN = 6.5;
-  const BODY_TOP = 5.56, SHH = 0.62, FLARE = 0.86;
-  const R = 0.615;
-  const WALL = 0.075, BASE = 0.34, FILL = 6.22;
-  const LW = 2.74, LH = LW * 2304 / 1728, LY = 3.11;
-  const RECESS = 0.035;
-  const SEG = 256, SQ = 3;
-  const BOTTLE_H = 8.65, BOTTLE_MID = 4.35; // full height with cap, and the point it spins around
   const { smoothstep } = THREE.MathUtils;
 
-  function ring(a, b, n) {
-    const N = 1000, P = [], cum = [0];
-    for (let i = 0; i <= N; i++) {
-      const t = i / N * Math.PI * 2, c = Math.cos(t), s = Math.sin(t), e = 2 / n;
-      P.push([a * Math.sign(c) * Math.abs(c) ** e, b * Math.sign(s) * Math.abs(s) ** e]);
-      if (i) cum.push(cum[i - 1] + Math.hypot(P[i][0] - P[i - 1][0], P[i][1] - P[i - 1][1]));
-    }
-    const out = []; let j = 0;
-    for (let k = 0; k <= SEG; k++) {
-      const T = k / SEG * cum[N];
-      while (j < N - 1 && cum[j + 1] < T) j++;
-      const f = (T - cum[j]) / (cum[j + 1] - cum[j] || 1);
-      const x = P[j][0] + (P[j + 1][0] - P[j][0]) * f, z = P[j][1] + (P[j + 1][1] - P[j][1]) * f;
-      const gx = n / a * Math.sign(x) * Math.abs(x / a) ** (n - 1), gz = n / b * Math.sign(z) * Math.abs(z / b) ** (n - 1);
-      const l = Math.hypot(gx, gz) || 1;
-      out.push([x, z, gx / l, gz / l]);
-    }
-    return out;
-  }
-  function rows() {
-    const r = [[0, 1.9, .8, BN - 1], [0.04, 1.99, .89, BN], [0.1, BW, BD, BN]];
-    for (let y = 0.135; y < BODY_TOP; y += 0.04) r.push([y, BW, BD, BN]);
-    const shoulder = p => {
-      const c = Math.cos(p), s = Math.sin(p);
-      return [BODY_TOP + SHH * s ** (2 / SQ), FLARE + (BW - FLARE) * c ** (2 / SQ), FLARE + (BD - FLARE) * c ** (2 / SQ), 2 + (BN - 2) * c ** 1.2];
-    };
-    for (let i = 0; i <= 40; i++) r.push(shoulder(i / 40 * Math.PI / 2));
-    const yTop = BODY_TOP + SHH;
-    for (let i = 1; i <= 10; i++) { const t = i / 10, rr = R + (FLARE - R) * (1 - t) ** 2; r.push([yTop + .3 * t, rr, rr, 2]); }
-    for (let y = yTop + .35; y < 7.6; y += 0.05) r.push([y, R, R, 2]);
-    r.push([7.62, R, R, 2]);
-    const i = r.findIndex(q => q[0] >= FILL), A = r[i - 1], B = r[i], t = (FILL - A[0]) / (B[0] - A[0]);
-    r.splice(i, 0, [FILL, A[1] + (B[1] - A[1]) * t, A[2] + (B[2] - A[2]) * t, A[3] + (B[3] - A[3]) * t, 'fill']);
-    return r;
-  }
-  function panelSD(x, y) {
-    const hx = LW / 2 + .07, hy = LH / 2 + .07, rr = .14;
-    const qx = Math.abs(x) - hx + rr, qy = Math.abs(y - LY) - hy + rr;
-    return Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - rr;
-  }
-  function dispAt(u, x, y, z, outer) {
-    let m = 0.25 + 0.75 * smoothstep(y, 0.08, 0.45);
-    m *= 1 - 0.75 * smoothstep(y, BODY_TOP - .1, BODY_TOP + .45);
-    if (y > BODY_TOP + SHH) m *= y > BODY_TOP + SHH + .25 ? 0 : 0.4;
-    let rec = 0;
-    const d = panelSD(x, y);
-    m *= smoothstep(d, .03, .22);
-    if (outer) rec = -RECESS * (1 - smoothstep(d, -.07, .012));
-    return (hammer(u * 5, y / 8.6 * 3.6) - .42) * 0.11 * m + rec;
-  }
-  const faceZ = x => BD * (1 - Math.min(1, Math.abs(x) / BW) ** BN) ** (1 / BN);
-
-  function loft(rs, closeBottom, closeTop, inset = 0) {
-    const pos = [], uv = [], idx = [], W = SEG + 1;
-    for (const [y, a, b, n] of rs) {
-      for (const [i, [x, z, nx, nz]] of ring(a - inset, b - inset, n).entries()) {
-        const u = i / SEG, d = dispAt(u, x, y, z, !inset);
-        pos.push(x + nx * d, y, z + nz * d); uv.push(u, y / 8.6);
-      }
-    }
-    for (let r = 0; r < rs.length - 1; r++) for (let i = 0; i < SEG; i++) {
-      const p = r * W + i; idx.push(p, p + W, p + 1, p + 1, p + W, p + W + 1);
-    }
-    const fan = (r, up) => {
-      const c = pos.length / 3; pos.push(0, rs[r][0], 0); uv.push(.5, .5);
-      for (let i = 0; i < SEG; i++) { const p = r * W + i; up ? idx.push(c, p + 1, p) : idx.push(c, p, p + 1); }
-    };
-    if (closeBottom) fan(0, false);
-    if (closeTop) fan(rs.length - 1, true);
+  // ---------- shape, hammered glass, liquid: built in a worker (see shape.js) ----------
+  const heavy = new Promise((ok, no) => {
+    const w = new Worker(new URL('./geometry.worker.js', import.meta.url), { type: 'module' });
+    w.onmessage = e => { ok(e.data); w.terminate(); };
+    w.onerror = e => { w.terminate(); no(e); };
+  }).catch(() => buildHeavy()); // no module workers: same work, on this thread
+  const fineNormal = (() => {
+    const c = document.createElement('canvas'); c.width = c.height = 256;
+    const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    return t;
+  })();
+  fineNormal.repeat.set(10, 6);
+  const toGeometry = d => {
     const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-    g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
-    g.setIndex(idx); g.computeVertexNormals();
-    const nrm = g.attributes.normal;
-    for (let r = 0; r < rs.length; r++) {
-      const A = r * W, B = A + SEG;
-      const v = new THREE.Vector3(nrm.getX(A) + nrm.getX(B), nrm.getY(A) + nrm.getY(B), nrm.getZ(A) + nrm.getZ(B)).normalize();
-      nrm.setXYZ(A, v.x, v.y, v.z); nrm.setXYZ(B, v.x, v.y, v.z);
-    }
+    g.setAttribute('position', new THREE.BufferAttribute(d.position, 3));
+    g.setAttribute('normal', new THREE.BufferAttribute(d.normal, 3));
+    g.setAttribute('uv', new THREE.BufferAttribute(d.uv, 2));
+    g.setIndex(new THREE.BufferAttribute(d.index, 1));
     return g;
-  }
+  };
 
   // pivot (position, size, lean, phone tilt) > spinner (turning) > bottle (model)
   const pivot = new THREE.Group(); pivot.rotation.order = 'ZXY';
@@ -237,12 +106,11 @@ export function createBottle(canvas, onProgress = () => {}) {
 
   // ---------- liquid ----------
   const caustic = (() => {
-    const S = 256, f = field(S, 71, [[5, 1, 0], [10, .6, 1], [20, .25, 1]]), d = new Uint8Array(S * S * 4);
-    for (let i = 0; i < S * S; i++) { d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = f[i] * 255; d[i * 4 + 3] = 255; }
+    const S = 256, d = new Uint8Array(S * S * 4); // filled in when the worker is done
     const t = new THREE.DataTexture(d, S, S); t.wrapS = t.wrapT = THREE.RepeatWrapping;
     t.magFilter = t.minFilter = THREE.LinearFilter; t.needsUpdate = true; return t;
   })();
-  const PROF_N = 512, PROF_H = 7.6, LIQ_TOP = 7.3;
+  const PROF_N = 512, PROF_H = 7.6;
   const profAt = y => {
     let i = all.findIndex(r => r[0] >= y);
     if (i < 0) i = all.length - 1; if (i < 1) i = 1;
@@ -314,8 +182,8 @@ export function createBottle(canvas, onProgress = () => {}) {
         #include <colorspace_fragment>
       }`
   });
-  const liqRows = [[BASE, BW, BD, BN], ...all.filter(r => r[0] > BASE + .02 && r[0] <= LIQ_TOP)];
-  bottle.add(new THREE.Mesh(loft(liqRows, true, false, WALL), liquidMat));
+  const liquid = new THREE.Mesh(new THREE.BufferGeometry(), liquidMat);
+  bottle.add(liquid);
 
   // bubbles that rise after a hard shake
   const NB = 90, bubPos = new Float32Array(NB * 3).fill(-1000);
@@ -336,7 +204,7 @@ export function createBottle(canvas, onProgress = () => {}) {
   bottle.add(bubbles);
 
   // ---------- glass ----------
-  const glass = new THREE.Mesh(loft(all, true, false), new THREE.MeshPhysicalMaterial({
+  const glass = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshPhysicalMaterial({
     color: 0xffffff, roughness: 0, metalness: 0, transmission: 1, thickness: 1.45, ior: 1.6,
     attenuationColor: new THREE.Color(0xfff1dc), attenuationDistance: 5,
     specularIntensity: 1, specularColor: new THREE.Color(0xffffff),
@@ -417,7 +285,7 @@ export function createBottle(canvas, onProgress = () => {}) {
 
   // ---------- artwork (loaded from assets/textures, with progress) ----------
   const loader = new THREE.TextureLoader();
-  let loaded = 0; const TOTAL = 11;
+  let loaded = 0; const TOTAL = 12;
   const tick = v => { loaded++; onProgress(loaded / (TOTAL + 1)); return v; };
   const tex = (url, srgb = true) => new Promise((ok, no) => loader.load(TEX + url, t => {
     if (srgb) t.colorSpace = THREE.SRGBColorSpace;
@@ -512,10 +380,18 @@ export function createBottle(canvas, onProgress = () => {}) {
   }
 
   const ready = Promise.all([
-    tex('label-front.jpg'), tex('cap-mask.png', false), pixels('cap-height.png'), pixels('cap-crest.png'),
-    image('exepublisher-word.png'), image('exepublisher-icon.png'), tex('label-front-mr.png', false), tex('label-front-height.png', false),
-    tex('label-back.jpg'), tex('label-back-mr.png', false), tex('label-back-height.png', false)
-  ]).then(([labelTex, maskTex, wordH, crest, exeWord, exeIcon, labelMR, labelH, backTex, backMR, backH]) => {
+    tex('label-front.jpg'), tex('cap-mask.webp', false), pixels('cap-height.webp'), pixels('cap-crest.webp'),
+    image('exepublisher-word.webp'), image('exepublisher-icon.webp'), tex('label-front-mr.webp', false), tex('label-front-height.webp', false),
+    tex('label-back.jpg'), tex('label-back-mr.webp', false), tex('label-back-height.webp', false),
+    heavy.then(tick)
+  ]).then(([labelTex, maskTex, wordH, crest, exeWord, exeIcon, labelMR, labelH, backTex, backMR, backH, built]) => {
+    // the worker's results go into the meshes and textures that are already in the scene
+    glass.geometry = toGeometry(built.glass);
+    liquid.geometry = toGeometry(built.liquid);
+    caustic.image.data.set(built.caustic); caustic.needsUpdate = true;
+    const fc = fineNormal.image; fc.getContext('2d').putImageData(new ImageData(built.fineNormal, 256, 256), 0, 0);
+    fineNormal.needsUpdate = true;
+
     const rc = document.createElement('canvas'); rc.width = 274; rc.height = 365;
     const rx = rc.getContext('2d'); rx.fillStyle = '#000'; rx.fillRect(0, 0, 274, 365);
     rx.fillStyle = '#fff'; rx.beginPath(); rx.roundRect ? rx.roundRect(1, 1, 272, 363, 6) : rx.rect(1, 1, 272, 363); rx.fill();

@@ -2,8 +2,9 @@
 //  ANDIȘURONNO: site logic
 //  splash · page switching · dock · phone tilt · reviews · buy · hotspots
 // =====================================================================
-import { createBottle } from './bottle.js';
 import { HOTSPOTS } from './hotspots.js';
+import { prefetchTextures } from './textures.js';
+import posterUrl from '../assets/bottle-poster.webp';
 
 const $ = s => document.querySelector(s);
 const root = document.documentElement;
@@ -35,19 +36,59 @@ function finishSplash() {
 
 // ---------------------------------------------------------------------
 // The 3D bottle
+// three.js is loaded only after the splash is on screen, and only on phones
+// with a real GPU. Until it exists, calls go to a stand-in that remembers the
+// latest pose / scroll / tilt etc. and hands them over once the bottle is built.
 // ---------------------------------------------------------------------
-let bottle;
-try {
-  bottle = createBottle($('#scene'), p => { progBottle = p; });
-  bottle.ready.catch(err => { console.error(err); progBottle = 1; });
-} catch (err) {
-  // no WebGL: the site still works, just without the bottle
-  console.error(err); progBottle = 1;
-  bottle = new Proxy({}, { get: () => () => false });
+let real = null;
+const REPLAY = new Set(['onFrame', 'setPose', 'setScroll', 'setTilt', 'setTitleRect', 'setFocusArea']);
+const pending = new Map();
+const bottle = new Proxy({}, {
+  get: (_, key) => (...args) => {
+    if (real) return real[key]?.(...args);
+    if (REPLAY.has(key)) pending.set(key, args);
+    return false;
+  }
+});
+
+// A software renderer (no GPU) would draw every frame on the CPU and freeze the
+// phone, so there the site runs without the 3D bottle, like it does without WebGL.
+function hasRealGPU() {
+  try {
+    const c = document.createElement('canvas'), opts = { failIfMajorPerformanceCaveat: true };
+    const gl = c.getContext('webgl2', opts) || c.getContext('webgl', opts);
+    if (!gl) return false;
+    const info = gl.getExtension('WEBGL_debug_renderer_info');
+    const name = info ? String(gl.getParameter(info.UNMASKED_RENDERER_WEBGL)) : '';
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return !/swiftshader|llvmpipe|softpipe|software|basic render/i.test(name);
+  } catch { return false; }
 }
 
-// once the 3D is ready, the HTML "PRICELESS" turns invisible and the 3D one (behind the bottle) takes over
-bottle.ready?.then?.(() => root.classList.add('has-3d'));
+async function start3D() {
+  if (!hasRealGPU()) {
+    const img = new Image(); img.id = 'poster'; img.alt = ''; img.decoding = 'async'; img.fetchPriority = 'low';
+    img.src = posterUrl; $('#scene').after(img);
+    root.classList.add('no-3d'); progBottle = 1; return;
+  }
+  // let the browser paint the splash first, then fetch and build the bottle
+  await new Promise(ok => requestAnimationFrame(() => setTimeout(ok, 0)));
+  const warm = prefetchTextures(); // kept referenced until the bottle has its own copies
+  try {
+    const { createBottle } = await import('./bottle.js');
+    const b = createBottle($('#scene'), p => { progBottle = p; });
+    real = b;
+    for (const [key, args] of pending) b[key](...args);
+    pending.clear();
+    // once the 3D is ready, the HTML "PRICELESS" turns invisible and the 3D one (behind the bottle) takes over
+    b.ready.then(() => root.classList.add('has-3d'), err => { console.error(err); progBottle = 1; }).finally(() => warm.length = 0);
+  } catch (err) {
+    // no WebGL: the site still works, just without the bottle
+    console.error(err); real = null; progBottle = 1;
+  }
+}
+start3D();
+
 function sendTitle() {
   if (current !== 'buy') return;
   const r = $('.price-title').getBoundingClientRect();
@@ -74,7 +115,7 @@ function show(name) {
     if (v === el) { v.hidden = false; requestAnimationFrame(() => v.classList.add('active')); }
     else if (!v.hidden) { v.classList.remove('active'); setTimeout(() => { if (!v.classList.contains('active')) v.hidden = true; }, 600); }
   }
-  current = name;
+  current = name; root.dataset.view = name;
   bottle.setPose(name === 'home' && inReviews ? 'reviews' : name);
   if (name === 'buy') { sendTitle(); setTimeout(sendTitle, 750); }
   if (name === 'surprise') startConfetti(); else stopConfetti();
@@ -97,7 +138,7 @@ home.addEventListener('scroll', () => {
   const p = Math.min(1, home.scrollTop / innerHeight);
   bottle.setScroll(p);
   const now = p > .45;
-  if (now !== inReviews) { inReviews = now; home.classList.toggle('in-reviews', now); if (current === 'home') bottle.setPose(now ? 'reviews' : 'home'); }
+  if (now !== inReviews) { inReviews = now; home.classList.toggle('in-reviews', now); root.classList.toggle('in-reviews', now); if (current === 'home') bottle.setPose(now ? 'reviews' : 'home'); }
 }, { passive: true });
 $('#toReviews').addEventListener('click', () => $('#reviews').scrollIntoView({ behavior: 'smooth' }));
 $('#backTop').addEventListener('click', () => home.scrollTo({ top: 0, behavior: 'smooth' }));
@@ -286,7 +327,7 @@ const dots = HOTSPOTS.map((h, i) => {
   layer.appendChild(b);
   return b;
 });
-bottle.onFrame?.(pts => {
+bottle.onFrame(pts => {
   if (current !== 'bottle') return;
   pts.forEach((p, i) => {
     dots[i].style.transform = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px)`;
